@@ -1,0 +1,19 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# Временные файлы конвертации
+*.preview.png
+*.preview_outline.png
+
+# Готовые модели (при необходимости раскомментируйте, чтобы не хранить в git)
+# *.stl
+
+# Редакторы / ОС
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini
