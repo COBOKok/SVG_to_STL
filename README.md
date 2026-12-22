@@ -10,7 +10,7 @@
 |---|---|---|
 | `dxf2stl.py` | `.dxf` | DXF → STL с графическим интерфейсом (выбор слоёв, превью) |
 | `svg2stl.py` | `.svg` | SVG → STL, простой запуск через `.bat` |
-| `drill_svg.py` | `.svg` | SVG → G-code сверловки отверстий для CNC (GUI) |
+| `drill_svg.py` | `.svg` | SVG → G-code сверловки и обрезки по контуру для CNC (GUI) |
 
 ## Возможности
 
@@ -72,6 +72,11 @@ python dxf2stl.py board.dxf board.stl --layers TopLayer,Multi-Layer
   код (`D030`, `D080`, ...) и свой блок G-code.
 - **Вывод** — один файл (подпрограммы подряд, смена инструмента через `M0`) или
   отдельный файл на каждый диаметр (`<имя>_D080.nc`).
+- **Обрезка по контуру платы** (фреза, подпрограмма `CUT`): диаметр фрезы,
+  смещение (снаружи — размер платы сохраняется, по линии, внутри), глубина,
+  глубина за проход (многопроходно), подача резания и врезания. Контур берётся
+  из слоя `BoardOutLine`; на превью показан оранжевым пунктиром. В split-режиме
+  сохраняется отдельным файлом `<имя>_CUT.nc`.
 
 Отверстия берутся из SVG (vias, пады, `pad_hole`), координаты — от левого нижнего
 угла контура платы (`BoardOutLine`). В конце каждой подпрограммы и в конце
@@ -80,13 +85,18 @@ python dxf2stl.py board.dxf board.stl --layers TopLayer,Multi-Layer
 CLI:
 
 ```bash
-python drill_svg.py board.svg --list                 # список диаметров
+python drill_svg.py board.svg --list                 # список диаметров (+ контур с --cut)
 python drill_svg.py board.svg --out board.nc --drills 0.3,0.8
+python drill_svg.py board.svg --out board.nc --drills 0.3,0.8 --cut
+python drill_svg.py board.svg --out board.nc --no-drills --cut   # только обрезка
 #   --origin bottom-left|bottom-right|top-left|top-right|center|custom
 #   --origin-x 0 --origin-y 0     своё начало координат (custom)
 #   --safe-z 5 --depth 1.8 --feed 120 --spindle 10000
 #   --tol 0.02                    объединять диаметры в пределах ±, мм
-#   --split                       отдельный файл на каждый диаметр
+#   --split                       отдельный файл на каждый диаметр / CUT
+#   --cut-depth 1.8 --cut-step 0.6     глубина обрезки и за один проход
+#   --cut-feed 300 --cut-plunge-feed 60   подачи резания и врезания
+#   --cut-tool 0.8 --cut-offset outside|center|inside   фреза и смещение
 ```
 
 ## Как это работает
