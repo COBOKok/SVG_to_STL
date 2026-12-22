@@ -33,7 +33,7 @@ drill_svg.py — генератор G-code для сверловки отвер�
               [--drills 0.3,0.8] [--tol 0.02] [--split] [--list]
               [--cut] [--no-drills] [--cut-depth 1.8] [--cut-step 0.6]
               [--cut-feed 300] [--cut-plunge-feed 60] [--cut-tool 0.8]
-              [--cut-offset outside|center|inside]
+              [--cut-offset outside|center|inside] [--merge]
 """
 
 import argparse
@@ -330,7 +330,7 @@ def ascii_comment(s):
 
 
 def build_gcode(board, groups, selected_idx, params, origin='bottom-left',
-                origin_x=0.0, origin_y=0.0, mode='single', cut=None):
+                origin_x=0.0, origin_y=0.0, mode='single', cut=None, merge=False):
     """Генерирует G-code.
 
     groups       — все группы отверстий (из group_holes + assign_codes)
@@ -340,8 +340,11 @@ def build_gcode(board, groups, selected_idx, params, origin='bottom-left',
                    'split'  (отдельный файл на каждую группу / контур)
     cut          — None или dict: tool_d, offset ('outside'/'center'/'inside'),
                    depth, step, feed, plunge — обрезка по контуру платы
+    merge        — True: все выбранные отверстия сверлятся одним блоком
+                   (одним сверлом, без смены инструмента между диаметрами)
     Возвращает dict: {код подпрограммы: текст} (для split) или {'ALL': текст}.
-    Код подпрограммы обрезки — 'CUT'.
+    Коды подпрограмм: диаметр ('D080'), объединённая сверловка — 'DRILL',
+    обрезка по контуру — 'CUT'.
     """
     safe_z = float(params['safe_z'])
     depth = abs(float(params['depth']))
@@ -404,6 +407,28 @@ def build_gcode(board, groups, selected_idx, params, origin='bottom-left',
         lines.append('G0 X0.000 Y0.000')
         lines.append('M5')
 
+    def merged_block(lines):
+        """Все выбранные отверстия одним блоком (одно сверло, без M0)."""
+        items = []
+        for g in sel:
+            items.extend(g['items'])
+        labels = ', '.join(group_label(g) for g in sel)
+        lines.append('')
+        lines.append(f'(=== PROGRAM DRILL: ALL SELECTED HOLES, {len(items)} HOLES ===)')
+        lines.append(f'(DIAMETERS: {labels} MM - ONE TOOL)')
+        lines.append(f'M3 S{spindle}')
+        lines.append(f'G0 Z{fmt(safe_z)}')
+        for h in items:
+            x = h['xb'] - off_x
+            y = h['yb'] - off_y
+            lines.append(f'G0 X{fmt(x)} Y{fmt(y)}')
+            lines.append(f'G0 Z{fmt(approach)}')
+            lines.append(f'G1 Z{fmt(-depth)} F{feed:.1f}')
+            lines.append(f'G0 Z{fmt(safe_z)}')
+        lines.append(f'G0 Z{fmt(safe_z)}')
+        lines.append('G0 X0.000 Y0.000')
+        lines.append('M5')
+
     def cut_block(lines):
         if not cut or not cut_rings:
             return
@@ -443,13 +468,21 @@ def build_gcode(board, groups, selected_idx, params, origin='bottom-left',
     result = {}
 
     if mode == 'split':
-        for grp in sel:
-            lines = []
-            header(lines, f'SUBPROGRAM {grp["code"]}: DRILL D={group_label(grp)} MM, '
-                          f'{len(grp["items"])} HOLES')
-            sub_block(lines, 1, 1, grp)
-            footer(lines)
-            result[grp['code']] = '\n'.join(lines) + '\n'
+        if merge:
+            if sel:
+                lines = []
+                header(lines, f'PROGRAM DRILL: ALL SELECTED HOLES ({len(sel)} DIAMETERS), ONE TOOL')
+                merged_block(lines)
+                footer(lines)
+                result['DRILL'] = '\n'.join(lines) + '\n'
+        else:
+            for grp in sel:
+                lines = []
+                header(lines, f'SUBPROGRAM {grp["code"]}: DRILL D={group_label(grp)} MM, '
+                              f'{len(grp["items"])} HOLES')
+                sub_block(lines, 1, 1, grp)
+                footer(lines)
+                result[grp['code']] = '\n'.join(lines) + '\n'
         if cut and cut_rings:
             lines = []
             header(lines, f'SUBPROGRAM CUT: BOARD OUTLINE, TOOL D={float(cut["tool_d"]):.2f} MM, '
@@ -457,6 +490,25 @@ def build_gcode(board, groups, selected_idx, params, origin='bottom-left',
             cut_block(lines)
             footer(lines)
             result['CUT'] = '\n'.join(lines) + '\n'
+        return result
+
+    if merge:
+        names = (['DRILL'] if sel else []) + (['CUT'] if (cut and cut_rings) else [])
+        lines = []
+        header(lines, f'PROGRAMS: {len(names)} ({", ".join(names)})')
+        total = len(names)
+        n = 0
+        if sel:
+            n += 1
+            merged_block(lines)
+        if cut and cut_rings:
+            n += 1
+            if n > 1:
+                lines.append('')
+                lines.append(f'M0 (CHANGE TOOL: CUT BOARD OUTLINE WITH D={float(cut["tool_d"]):.2f} MM END MILL)')
+            cut_block(lines)
+        footer(lines)
+        result['ALL'] = '\n'.join(lines) + '\n'
         return result
 
     names = [g['code'] for g in sel] + (['CUT'] if (cut and cut_rings) else [])
@@ -555,12 +607,16 @@ def run_cli(args):
         'spindle': args.spindle,
         'approach': args.approach,
     }
-    kw = dict(origin=args.origin, origin_x=args.origin_x, origin_y=args.origin_y, cut=cut)
+    kw = dict(origin=args.origin, origin_x=args.origin_x, origin_y=args.origin_y,
+              cut=cut, merge=args.merge)
 
     if args.split:
-        codes = [groups[i]['code'] for i in sel]
-        if cut:
-            codes.append('CUT')
+        if args.merge:
+            codes = (['DRILL'] if sel else []) + (['CUT'] if cut else [])
+        else:
+            codes = [groups[i]['code'] for i in sel]
+            if cut:
+                codes.append('CUT')
         out_dir = os.path.dirname(os.path.abspath(args.out or args.input))
         if args.out:
             os.makedirs(out_dir, exist_ok=True)
@@ -572,6 +628,9 @@ def run_cli(args):
                 f.write(res[code])
             if code == 'CUT':
                 print(f'Записан: {files[code]} (обрезка по контуру)')
+            elif code == 'DRILL':
+                n = sum(len(groups[i]['items']) for i in sel)
+                print(f'Записан: {files[code]} ({n} отв., все одним сверлом)')
             else:
                 n = sum(len(groups[i]['items']) for i in sel if groups[i]['code'] == code)
                 print(f'Записан: {files[code]} ({n} отв., {code})')
@@ -581,7 +640,9 @@ def run_cli(args):
         with open(out, 'w', encoding='ascii', newline='\n') as f:
             f.write(res['ALL'])
         total = sum(len(groups[i]['items']) for i in sel)
-        extra = ', + обрезка по контуру' if cut else ''
+        extra = ', все одним сверлом' if (args.merge and sel) else ''
+        if cut:
+            extra += ', + обрезка по контуру'
         print(f'Записан: {out} ({total} отв., подпрограмм {len(sel)}{extra})')
     return 0
 
@@ -614,6 +675,7 @@ def run_gui(initial_file=None):
     spindle_var = tk.StringVar(value=str(DEFAULT_SPINDLE))
     tol_var = tk.StringVar(value=str(GROUP_TOL_MM))
     mode_var = tk.StringVar(value='single')
+    merge_var = tk.BooleanVar(value=False)
     cut_var = tk.BooleanVar(value=False)
     cut_tool_var = tk.StringVar(value=str(DEFAULT_CUT_TOOL))
     cut_offset_label_var = tk.StringVar(value=CUT_OFFSETS[0][1])
@@ -739,8 +801,15 @@ def run_gui(initial_file=None):
         if cut and (cut['depth'] <= 0 or cut['step'] <= 0 or cut['feed'] <= 0
                     or cut['plunge'] <= 0 or cut['tool_d'] <= 0):
             return None
-        kw = dict(origin=origin_var.get(), origin_x=oxm, origin_y=oym, cut=cut)
+        kw = dict(origin=origin_var.get(), origin_x=oxm, origin_y=oym, cut=cut,
+                  merge=merge_var.get())
         if mode_var.get() == 'split':
+            if merge_var.get():
+                if not sel:
+                    res = build_gcode(board, state['groups'], [], params, mode='split', **kw)
+                    return res.get('CUT')
+                res = build_gcode(board, state['groups'], sel, params, mode='split', **kw)
+                return res.get('DRILL')
             pick = sel[0] if sel else None
             res = build_gcode(board, state['groups'], [pick] if pick is not None else [],
                               params, mode='split', **kw)
@@ -872,14 +941,18 @@ def run_gui(initial_file=None):
                 messagebox.showerror('Ошибка', 'Не удалось построить контур обрезки')
                 return
 
-        kw = dict(origin=origin_var.get(), origin_x=oxm, origin_y=oym, cut=cut)
+        kw = dict(origin=origin_var.get(), origin_x=oxm, origin_y=oym, cut=cut,
+                  merge=merge_var.get())
         if mode_var.get() == 'split':
             folder = filedialog.askdirectory(title='Куда сохранить подпрограммы (.nc)')
             if not folder:
                 return
-            codes = [state['groups'][i]['code'] for i in sel]
-            if cut:
-                codes.append('CUT')
+            if merge_var.get():
+                codes = (['DRILL'] if sel else []) + (['CUT'] if cut else [])
+            else:
+                codes = [state['groups'][i]['code'] for i in sel]
+                if cut:
+                    codes.append('CUT')
             files = split_filenames(board['file'], codes, folder)
             try:
                 res = build_gcode(board, state['groups'], sel, params, mode='split', **kw)
@@ -910,6 +983,8 @@ def run_gui(initial_file=None):
                 return
             total = sum(len(state['groups'][i]['items']) for i in sel)
             extra = ' + обрезка по контуру' if cut else ''
+            if merge_var.get() and sel:
+                extra += ', одним сверлом'
             status_var.set(f'Готово: {os.path.basename(out)} ({total} отв.{extra})')
             messagebox.showinfo('Готово', f'Записан:\n{out}\n\n'
                                 f'Отверстий: {total}, подпрограмм: {len(sel)}{extra}')
@@ -1006,10 +1081,12 @@ def run_gui(initial_file=None):
     ttk.Radiobutton(f_mode, text='Отдельный файл на каждый диаметр / CUT',
                     variable=mode_var, value='split',
                     command=update_code_preview).pack(anchor='w')
+    ttk.Checkbutton(f_mode, text='Все выбранные — одним сверлом (без M0)',
+                    variable=merge_var, command=update_code_preview).pack(anchor='w', pady=(3, 0))
 
     for v in (safe_z_var, depth_var, feed_var, spindle_var, ox_var, oy_var, mode_var,
-              cut_tool_var, cut_offset_label_var, cut_depth_var, cut_step_var, cut_feed_var,
-              cut_plunge_var):
+              merge_var, cut_tool_var, cut_offset_label_var, cut_depth_var, cut_step_var,
+              cut_feed_var, cut_plunge_var):
         v.trace_add('write', lambda *_: update_code_preview())
     for v in (ox_var, oy_var):
         v.trace_add('write', lambda *_: draw_board())
@@ -1109,6 +1186,8 @@ def main():
                     help='диаметр фрезы для обрезки, мм')
     ap.add_argument('--cut-offset', default='outside', choices=[k for k, _ in CUT_OFFSETS],
                     help='смещение фрезы относительно контура')
+    ap.add_argument('--merge', action='store_true',
+                    help='все выбранные отверстия одним блоком (одним сверлом, без M0)')
     args = ap.parse_args()
 
     if args.input and (args.out or args.list):
